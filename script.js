@@ -76,16 +76,55 @@ const getSettings = () => Object.assign({}, DEFAULT_SETTINGS, read(KEYS.settings
 const setSettings = v  => write(KEYS.settings, v);
 
 function saveOrders(orders) {
-    try { write(KEYS.orders, orders); } 
+    try { write(KEYS.orders, orders); }
     catch (err) {
         const trimmed = orders.map((o, i) => i === orders.length - 1 ? o : Object.assign({}, o, { payment: Object.assign({}, o.payment, { proof: null }) }));
-        try { write(KEYS.orders, trimmed); showToast('⚠️ Penyimpanan penuh — bukti bayar lama dibersihkan'); } 
+        try { write(KEYS.orders, trimmed); showToast('⚠️ Penyimpanan penuh — bukti bayar lama dibersihkan'); }
         catch (e2) { showToast('❌ Gagal menyimpan pesanan'); }
+    }
+    // Persist to Firestore for cross-device synchronization.
+    if (window.wsFirestore && window.wsCloudReady) {
+        Promise.all(orders.map(order => window.wsFirestore.collection('orders').doc(String(order.id)).set(order)))
+            .catch(err => console.error('Firestore: gagal menyimpan pesanan', err));
     }
 }
 
 initStore();
 let session = read(KEYS.session, null);
+
+// Firebase Firestore: real-time orders across customer/admin devices.
+window.wsFirestore = null;
+window.wsCloudReady = false;
+try {
+    if (window.firebase && window.firebaseConfig) {
+        if (!firebase.apps.length) firebase.initializeApp(window.firebaseConfig);
+        window.wsFirestore = firebase.firestore();
+        window.wsCloudReady = true;
+        window.wsFirestore.collection('orders').onSnapshot(snapshot => {
+            const cloudOrders = snapshot.docs.map(d => d.data());
+            if (cloudOrders.length) {
+                const localOrders = read(KEYS.orders, []);
+                const byId = new Map(localOrders.map(o => [String(o.id), o]));
+                cloudOrders.forEach(o => byId.set(String(o.id), o));
+                const merged = Array.from(byId.values()).sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+                write(KEYS.orders, merged);
+                refreshOrderViews();
+            }
+        }, err => console.error('Firestore listener error:', err));
+    }
+} catch (err) { console.error('Firebase init failed:', err); }
+
+function refreshOrderViews() {
+    if (session && session.role === 'admin' && adminOverlay && adminOverlay.classList.contains('open')) {
+        if (panelOrders && !panelOrders.hidden) renderAdminOrders();
+        if (panelReport && !panelReport.hidden) renderAdminReport();
+    }
+    if (session && session.role === 'customer' && document.getElementById('ordersModal').classList.contains('open')) renderMyOrders();
+    if (document.getElementById('payInstrModal').classList.contains('open') && payInstrOrderId) {
+        const updatedOrder = getOrders().find(o => o.id === payInstrOrderId);
+        if (updatedOrder) renderPayInstructions(updatedOrder);
+    }
+}
 
 /* =====================================================================
    2. UTIL UI
@@ -422,7 +461,8 @@ function newOrderId() {
     let n = orders.length + 1;
     let id = 'WS-' + String(n).padStart(3, '0');
     while (orders.some(o => o.id === id)) { n++; id = 'WS-' + String(n).padStart(3, '0'); }
-    return id;
+    // Random suffix reduces collisions if customers submit orders at the same time.
+    return id + '-' + Math.random().toString(36).slice(2, 6).toUpperCase();
 }
 
 function openPayInstructions(orderId) {
@@ -1052,23 +1092,7 @@ navLinks.querySelectorAll('a').forEach(link => link.addEventListener('click', ()
    10. SINKRONISASI REAL-TIME (CROSS-TAB)
    ===================================================================== */
 window.addEventListener('storage', (e) => {
-    // Mendeteksi jika ada perubahan data dari tab lain
-    if (e.key === KEYS.orders || e.key === 'ws_refresh_trigger') {
-        // Jika Admin sedang buka dashboard, refresh tabel pesanan
-        if (session && session.role === 'admin' && adminOverlay.classList.contains('open')) {
-            if (!panelOrders.hidden) renderAdminOrders();
-            if (!panelReport.hidden) renderAdminReport();
-        }
-        // Jika Pelanggan sedang buka pesanan saya, refresh status
-        if (session && session.role === 'customer' && document.getElementById('ordersModal').classList.contains('open')) {
-            renderMyOrders();
-        }
-        // Refresh instruksi pembayaran jika sedang terbuka
-        if (document.getElementById('payInstrModal').classList.contains('open') && payInstrOrderId) {
-            const updatedOrder = getOrders().find(o => o.id === payInstrOrderId);
-            if (updatedOrder) renderPayInstructions(updatedOrder);
-        }
-    }
+    if (e.key === KEYS.orders || e.key === 'ws_refresh_trigger') refreshOrderViews();
 });
 
 /* =====================================================================
